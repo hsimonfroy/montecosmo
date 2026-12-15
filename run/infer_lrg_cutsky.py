@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
-Field-level inference of local PNG on a cut-sky LRG light-cone mock (DESI DR2 NGC-like), with the configuration that gave
-unbiased fNL on the 12 AbacusSummit huge LRG mocks at k_max = 0.1 h/Mpc (see README, "Cut-sky LRG inference").
+Field-level inference of local PNG on a cut-sky LRG light-cone mock (DESI DR2 NGC-like), with the configuration used on
+the 12 AbacusSummit huge LRG mocks at k_max = 0.1 h/Mpc (see the README).
 
 The register is a whitened one (lik_type='white_gauss'): besides the usual register fields, it holds
     white_count_mesh  objects painted with weight nbar^-1/2, plus a unit white-noise fill outside the footprint,
