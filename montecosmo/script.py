@@ -308,7 +308,7 @@ def make_chains(save_dir, start=1, end=100, thinning=1, reparb=False, prefix="")
 
 
 
-def make_logdf_mesh(save_dir, start=1, end=100, thinning=1, prefix="", site='count_mesh'):
+def make_logdf_mesh(save_dir, start=1, end=100, thinning=1, prefix="", site='count_mesh', n_chunk=None):
     """
     Per-voxel likelihood of the observed `site` (default 'count_mesh') over the chains.
 
@@ -316,10 +316,10 @@ def make_logdf_mesh(save_dir, start=1, end=100, thinning=1, prefix="", site='cou
     base param (and the init field) to its fiducial value -- the chains, in sample space, override
     the inferred sites when passed to `logdf_mesh`. Thin the chains by `thinning`, then for each
     (chain, sample) evaluate model.logdf_mesh -> (logpdf, logcdf) of `site`, and save both mesh
-    chains to chains/{prefix}logdf_mesh.h5. Raise `thinning` if the file gets too big.
+    chains to chains/{prefix}logdf_mesh.h5. Chains are distributed with `map_chains` (one per GPU
+    when enough are allocated). Raise `thinning` if the file gets too big.
     """
     from montecosmo.chains import Chains
-    from montecosmo.utils import nvmap
     import sys
     save_dir = Path(save_dir)
     sys.stdout = sys.stderr = open(save_dir / "run.out", "a", buffering=1)
@@ -340,9 +340,30 @@ def make_logdf_mesh(save_dir, start=1, end=100, thinning=1, prefix="", site='cou
     params = {k: chains.data[k] for k in samp_names if k in chains.data} # drop diagnostics (logdensity, ...)
     print(f"logdf_mesh on { {k: jnp.shape(v) for k, v in params.items()} }")
 
-    logpdf_mesh, logcdf_mesh = jit(nvmap(lambda p: model.logdf_mesh(p, site=site), 2))(params)
+    n_chains = jnp.shape(next(iter(params.values())))[0]
+    per_chain = vmap(lambda p: model.logdf_mesh(p, site=site)) # vmap over samples within a chain
+    mapped = map_chains(per_chain, n_chains) # pmap over chains, one per GPU
+    if n_chunk is None:
+        logpdf_mesh, logcdf_mesh = mapped(params)
+        logpdf_mesh, logcdf_mesh = np.asarray(logpdf_mesh), np.asarray(logcdf_mesh)
+    else:
+        # Evaluate `n_chunk` samples at a time and accumulate on the host, so device memory scales
+        # with n_chunk instead of with the whole chain. The last (smaller) chunk costs one recompile.
+        n_samp = jnp.shape(next(iter(params.values())))[1]
+        logpdf_mesh = logcdf_mesh = None
+        for i in range(0, n_samp, n_chunk):
+            sub = {k: v[:, i:i + n_chunk] for k, v in params.items()}
+            p_, c_ = mapped(sub)
+            p_, c_ = np.asarray(p_), np.asarray(c_)
+            if logpdf_mesh is None:
+                logpdf_mesh = np.empty((n_chains, n_samp, *p_.shape[2:]), dtype=p_.dtype)
+                logcdf_mesh = np.empty_like(logpdf_mesh)
+            logpdf_mesh[:, i:i + n_chunk] = p_
+            logcdf_mesh[:, i:i + n_chunk] = c_
+            print(f"  logdf_mesh samples {i}-{i + p_.shape[1]}/{n_samp}", flush=True)
+            del p_, c_
     h5save(chains_dir / f"{prefix}logdf_mesh.h5",
-           {'logpdf_mesh': np.asarray(logpdf_mesh), 'logcdf_mesh': np.asarray(logcdf_mesh)})
+           {'logpdf_mesh': logpdf_mesh, 'logcdf_mesh': logcdf_mesh})
     print(f"saved {prefix}logdf_mesh.h5: logpdf/logcdf shape {tuple(logpdf_mesh.shape)}\n")
     sys.stdout.flush()
 
@@ -355,7 +376,8 @@ def make_posterior_pred(save_dir, start=1, end=100, thinning=1, n_chunk=32, pref
     Reload the model and condition it as during sampling EXCEPT on 'count_mesh', so the likelihood
     draws fresh counts. For each (chain, sample), rerun the model conditioned on the chain latents
     (sample space), exposing only 'intens_mesh' (the expected counts) and 'count_mesh' (a fresh
-    likelihood draw), and save both mesh chains to chains/{prefix}pred_mesh.h5. Thin the chains by
+    likelihood draw), and save both mesh chains to chains/{prefix}pred_mesh.h5. Chains are
+    distributed with `map_chains` (one per GPU when enough are allocated). Thin the chains by
     `thinning` (the file grows fast: 2 x final_shape meshes per kept sample) and predict by chunks
     of `n_chunk` samples to bound memory.
     """
@@ -379,12 +401,15 @@ def make_posterior_pred(save_dir, start=1, end=100, thinning=1, n_chunk=32, pref
     params = {k: chains.data[k] for k in samp_names if k in chains.data} # drop diagnostics (logdensity, ...)
     print(f"posterior_pred on { {k: jnp.shape(v) for k, v in params.items()} }")
 
-    n_samples = jnp.shape(next(iter(params.values())))[1]
+    n_chains, n_samples = jnp.shape(next(iter(params.values())))[:2]
+    # map_chains: pmap one chain per GPU (batch_ndim=1 -> vmap over samples within a chain);
+    # still chunk over samples and offload each chunk to host to bound device memory.
+    pred_chunk = map_chains(lambda seed, chunk: model.predict(
+        seed=seed, samples=chunk, batch_ndim=1, expose=['intens_mesh', 'count_mesh']), n_chains)
     preds = []
     for i in range(0, n_samples, n_chunk):
-        chunk = {k: v[:, i:i + n_chunk] for k, v in params.items()}
-        pred = model.predict(seed=jr.fold_in(jr.key(46), i), samples=chunk, batch_ndim=2,
-                             expose=['intens_mesh', 'count_mesh'])
+        chunk = tree.map(lambda v: v[:, i:i + n_chunk], params) # (n_chains, <=n_chunk, ...)
+        pred = pred_chunk(jr.split(jr.fold_in(jr.key(46), i), n_chains), chunk)
         preds.append({k: np.asarray(v) for k, v in pred.items()})
     preds = {k: np.concatenate([p[k] for p in preds], axis=1) for k in preds[0]}
     h5save(chains_dir / f"{prefix}pred_mesh.h5", preds)

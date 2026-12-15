@@ -746,8 +746,68 @@ class SkewNormal(Distribution):
         return jnp.broadcast_to(
             jnp.clip(self.skew, -self.max_skew, self.max_skew),
             self.batch_shape)
- 
- 
+
+
+class MarginalGaussianScale(Distribution):
+    """Gaussian likelihood with a single shared noise scale analytically marginalized out.
+
+    Model: value_i | s ~ N(loc_i, s^2 * weight_i) i.i.d. across the event (i=1..N), with a
+    SINGLE shared scale s tying every entry together (e.g. one noise level for the whole
+    field), and a Gamma(alpha, beta) prior (rate parametrization, mean alpha/beta) on the
+    precision lambda = 1/s^2 -- the 1-D case of the Normal-Wishart conjugate prior.
+    Marginalizing lambda in closed form gives, with z_i = (value_i - loc_i)/sqrt(weight_i)
+    and S2 = sum_i z_i**2:
+
+        log p(value) = -N/2 log(2 pi) - 1/2 sum(log weight)
+                       + alpha log(beta) - lgamma(alpha) + lgamma(alpha + N/2)
+                       - (alpha + N/2) log(beta + S2/2)
+
+    This is the joint density of a (generally correlated) multivariate Student-t on z with
+    2*alpha degrees of freedom and scale**2 = beta/alpha -- NOT a product of independent
+    per-entry Student-t's, which would instead assume an independent scale draw per entry.
+    The whole event collapses to one scalar log-density (batch_shape=()); event_shape is
+    the shape of loc, and there is no need for a separate `sample` site for the scale s.
+
+    Posterior on the precision, for downstream diagnostics: given value, lambda ~
+    Gamma(alpha + N/2, beta + S2/2).
+    """
+    arg_constraints = {"loc": constraints.real, "weight": constraints.positive,
+                        "alpha": constraints.positive, "beta": constraints.positive}
+    support = constraints.real_vector
+
+    def __init__(self, loc, weight=1., alpha=1., beta=1., *, validate_args=None):
+        self.loc, self.weight, self.alpha, self.beta = loc, weight, alpha, beta
+        event_shape = jnp.shape(loc)
+        super().__init__(batch_shape=(), event_shape=event_shape, validate_args=validate_args)
+
+    def sample(self, key, sample_shape=()):
+        k1, k2 = jr.split(key)
+        prec = jr.gamma(k1, self.alpha, shape=sample_shape) / self.beta # Gamma(alpha, rate=beta)
+        s = jnp.sqrt(1 / prec)
+        s = s.reshape(s.shape + (1,) * len(self.event_shape))
+        eps = jr.normal(k2, sample_shape + self.event_shape)
+        return self.loc + s * jnp.sqrt(self.weight) * eps
+
+    def log_prob(self, value):
+        z2 = (value - self.loc) ** 2 / self.weight
+        S2 = jnp.sum(z2)
+        N = z2.size
+        # NOTE: self.weight may be a scalar (shared across all N entries, e.g. no selection
+        # function), in which case jnp.sum(jnp.log(weight)) would silently return a SINGLE
+        # log(weight) instead of N*log(weight) -- broadcast to the event shape first so the
+        # sum (and its gradient, e.g. w.r.t. a sampled weight like ngbars) has the right size.
+        log_weight = jnp.broadcast_to(jnp.log(self.weight), jnp.shape(z2))
+        alpha, beta = self.alpha, self.beta
+        return (-0.5 * N * jnp.log(2 * jnp.pi) - 0.5 * jnp.sum(log_weight)
+                + alpha * jnp.log(beta) - gammaln(alpha) + gammaln(alpha + 0.5 * N)
+                - (alpha + 0.5 * N) * jnp.log(beta + 0.5 * S2))
+
+    def post_precision(self, value):
+        """Gamma(alpha, beta) posterior on lambda=1/s**2 given an observed value."""
+        z2 = (value - self.loc) ** 2 / self.weight
+        return self.alpha + 0.5 * z2.size, self.beta + 0.5 * jnp.sum(z2)
+
+
 def match_quadratic_gaussian(loc, scale1, scale2):
     """(mean, std, skew) for a SkewNormal matching the first three moments of
     loc + scale1*eps + scale2*(eps**2 - 1),  eps ~ N(0,1).

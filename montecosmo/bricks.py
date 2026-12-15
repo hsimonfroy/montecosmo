@@ -1163,8 +1163,12 @@ def set_radial_count(mesh, rmesh, redges, rcounts):
         count, low, high = x
         rmask = (low < rmesh) & (rmesh <= high)
         # carry = carry.at[rmask].multiply(count / (carry * rmask).mean())
-        # carry = jnp.where(rmask, carry / (carry * rmask).mean() * count, carry) # Could divide by zero for small shells?
-        carry = jnp.where(rmask, carry * count, carry)
+        # NOTE: normalize by the mean over the SHELL, i.e. sum/n_shell, not (carry * rmask).mean()
+        # = sum/n_total: the latter left each shell inflated by n_total/n_shell (5-16x for 8 shells on
+        # the HalfDome octant), which cancels only for n_rbins = 1. Could divide by zero for small shells.
+        mean_shell = safe_div((carry * rmask).sum(), rmask.sum())
+        carry = jnp.where(rmask, carry / mean_shell * count, carry)
+        # carry = jnp.where(rmask, carry * count, carry)
         return carry, None
 
     mesh = lax.scan(step, mesh, xs)[0]

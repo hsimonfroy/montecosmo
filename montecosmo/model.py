@@ -23,10 +23,11 @@ from montecosmo.bricks import (samp2base, samp2base_mesh, get_cosmology, lin_pow
 from montecosmo.nbody import (lpt, nbody_bf, nbody_bf_scan, chi2a, a2chi, a2g, g2a, a2f, 
                               nbody_tsit5, 
                               paint, read, deconv_paint, nufft, rfftk, top_hat)
-from montecosmo.metrics import spectrum, powtranscoh, distr_radial, distr_angular, mse_radius, mse_value, mse_wave
+from montecosmo.metrics import spectrum, powtranscoh, distr_radial, distr_angular, mse_radius, mse_value, mse_wave, mse_cumwave
 from montecosmo.utils import (ysave, yload, h5save, h5load,
                               cgh2rg, rg2cgh, ch2rshape, r2chshape, chreshape, masked2mesh, mesh2masked, scale_shape,
-                              nvmap, safe_div, DetruncTruncNorm, DetruncUnif, SinhArcsinh, QuadGaussian, TwoQuadGaussian, rg2cgh2)
+                              nvmap, safe_div, DetruncTruncNorm, DetruncUnif, SinhArcsinh, QuadGaussian, TwoQuadGaussian,
+                              MarginalGaussianScale, rg2cgh2)
 from montecosmo.chains import Chains
 
 
@@ -66,6 +67,7 @@ default_config={
         'n_rbins':None, # if None then set to maximum number of radial bins
         'lik_type': 'quad_gauss', # poisson, fourier_gauss, quad_gauss
         'bias_type': 'lagrangian', # lagrangian, eulerian
+        'marg_se': None, # if not None, (alpha, beta): analytically marginalize s_e (lik_type='shash' only)
         # Latents
         'precond':'kaiser', # real, fourier, kaiser
         'latents': {
@@ -153,8 +155,7 @@ default_config={
                 'fNL': {'group':'png',
                             'label':r'{f}_\mathrm{NL}',
                             'loc':0.,
-                            # 'scale':1e3,
-                            'scale':1e2,
+                            'scale':3e2,
                             'scale_fid':1e1,
                             },
                 'fNL_bp': {'group':'png',
@@ -505,6 +506,11 @@ class FieldLevelModel(Model):
         Preconditioning method: 'real', 'fourier', 'kaiser'.
     latents : dict
         Latent variables configuration.
+    marg_se : None or (alpha, beta)
+        If not None and lik_type='shash', analytically marginalize the noise scale s_e
+        (assumed the only nonzero stochastic term: s_ed, s_e2, s_ep must be fixed to 0)
+        under a Gamma(alpha, beta) prior on the precision 1/s_e**2, instead of sampling it.
+        s_e is excluded from the sampled latents (see utils.MarginalGaussianScale).
     """
     # Mesh and box parameters
     final_shape:np.ndarray
@@ -538,6 +544,7 @@ class FieldLevelModel(Model):
     n_rbins:None|int
     lik_type:str
     bias_type:str
+    marg_se:None|tuple
     # Latents
     precond:str
     latents:dict
@@ -622,6 +629,10 @@ class FieldLevelModel(Model):
 
         # Variables configuration
         self.latents = self._validate_latents()
+        if self.marg_se is not None:
+            assert self.lik_type == 'shash', "marg_se requires lik_type='shash'"
+            # Exclude s_e from sampling: analytically marginalized in likelihood() instead.
+            self.latents['s_e'] = self.latents['s_e'] | {'group': 'stoch_marg'}
         self.n_rbins, self.rmasked, self.redges, self.latents['ngbars'] = self._validate_rbins()
         self.groups = self._groups(base=True)
         self.groups_ = self._groups(base=False)
@@ -951,28 +962,37 @@ class FieldLevelModel(Model):
                 count_mesh = sample("count_mesh", TwoQuadGaussian(intens_mesh, scale1, scale2))
                 
             elif self.lik_type == 'shash':
-                delta = intens_mesh / selec_mesh - 1
-                # delta = jnp.fft.irfftn(chreshape(jnp.fft.rfftn(gxy_mesh), r2chshape(self.final_shape))) - 1
-                # debug.print("delta down {i}", i=(delta.mean(), delta.std(), delta.min(), delta.max()))
-                      
-                # scale1 = posit_fn(stoch['s_e'] + stoch['s_ed'] * delta) + 1e-9
-                scale1 = posit_fn(stoch['s_e'] + stoch['s_ed'] * delta + stoch['s_ep'] * phi) + 1e-9
-                scale1 *= selec_mesh**.5 * temp**.5
-                scale2 = stoch['s_e2']
-                scale2 *= selec_mesh**.5 
-            
-                # NOTE: Local moment-match to QuadGaussian(count_mesh, scale1, scale2) 
-                # (mean/std are exact and skew/tail match to first order in scale2/scale1):
-                #   mean = count_mesh                            (exact)
-                #   std  = (scale1**2 + 2*scale2**2)**.5         (exact: QuadGaussian variance)
-                #   skewness   = 3.540 * (scale2/scale1)         (first-order skew match)
-                #   tailweight = 1 + 5.884 * (scale2/scale1)**2  (first-order excess-kurtosis match)
-                ratio = scale2 / scale1
-                count_mesh = sample("count_mesh", SinhArcsinh(intens_mesh,
-                                                (scale1**2 + 2 * scale2**2)**.5,
-                                                3.540 * ratio,
-                                                1 + 5.884 * ratio**2))
-            return count_mesh 
+                if self.marg_se is not None:
+                    # Analytic marginalization of s_e, the only nonzero stochastic term
+                    # (s_ed=s_e2=s_ep must be fixed to 0), under a Gamma(alpha,beta) prior on
+                    # 1/s_e**2. See utils.MarginalGaussianScale: the resulting joint is a
+                    # (correlated) multivariate Student-t, NOT independent per-cell Student-t's.
+                    alpha, beta = self.marg_se
+                    count_mesh = sample("count_mesh", MarginalGaussianScale(
+                        intens_mesh, selec_mesh * temp, alpha, beta))
+                else:
+                    delta = intens_mesh / selec_mesh - 1
+                    # delta = jnp.fft.irfftn(chreshape(jnp.fft.rfftn(gxy_mesh), r2chshape(self.final_shape))) - 1
+                    # debug.print("delta down {i}", i=(delta.mean(), delta.std(), delta.min(), delta.max()))
+
+                    # scale1 = posit_fn(stoch['s_e'] + stoch['s_ed'] * delta) + 1e-9
+                    scale1 = posit_fn(stoch['s_e'] + stoch['s_ed'] * delta + stoch['s_ep'] * phi) + 1e-9
+                    scale1 *= selec_mesh**.5 * temp**.5
+                    scale2 = stoch['s_e2']
+                    scale2 *= selec_mesh**.5
+
+                    # NOTE: Local moment-match to QuadGaussian(count_mesh, scale1, scale2)
+                    # (mean/std are exact and skew/tail match to first order in scale2/scale1):
+                    #   mean = count_mesh                            (exact)
+                    #   std  = (scale1**2 + 2*scale2**2)**.5         (exact: QuadGaussian variance)
+                    #   skewness   = 3.540 * (scale2/scale1)         (first-order skew match)
+                    #   tailweight = 1 + 5.884 * (scale2/scale1)**2  (first-order excess-kurtosis match)
+                    ratio = scale2 / scale1
+                    count_mesh = sample("count_mesh", SinhArcsinh(intens_mesh,
+                                                    (scale1**2 + 2 * scale2**2)**.5,
+                                                    3.540 * ratio,
+                                                    1 + 5.884 * ratio**2))
+            return count_mesh
 
         # elif self.obs == 'pk':
         #     # Anisotropic power spectrum covariance, cf. [Grieb+2016](http://arxiv.org/abs/1509.04293)
@@ -1435,8 +1455,12 @@ class FieldLevelModel(Model):
             
         return mse_value(mesh0, mesh1, cell_length, vedges=vedges, min_count=min_count, aggr_fn=aggr_fn)
 
-    def mse_wave(self, mesh0, mesh1, kedges:int|float|list=None, include_corners=True):            
+    def mse_wave(self, mesh0, mesh1, kedges:int|float|list=None, include_corners=True):
         return mse_wave(mesh0, mesh1, self.box_size, kedges=kedges, include_corners=include_corners)
+
+    def mse_cumwave(self, mesh0, mesh1, final_shape=None, kedges:int|float|list=None, include_corners=True):
+        return mse_cumwave(mesh0, mesh1, self.box_size, final_shape=final_shape,
+                           kedges=kedges, include_corners=include_corners)
 
     def distr_radial(self, mesh, cell_length=None, redges:int|float|list=None, aggr_fn=None, from_masked=True):
         if cell_length is None:
@@ -1510,8 +1534,13 @@ class FieldLevelModel(Model):
         # because many high-wavevector amplitudes can be set to high.
         post_mesh *= scale_field 
 
-        # Return starting values for all latent parameters except those in data
-        start_params = {k: self.fiduc[k] for k in self.fiduc.keys() - self.data.keys()}
+        # Return starting values for all latent parameters except those in data. Only consider
+        # latents in a sampled group: one moved out (e.g. 's_e' under marg_se) has no sample site,
+        # so giving it a start value here would inject an ungoverned, gradient-free dimension into
+        # the sampler state (corrupting e.g. MCLMC's shared isokinetic energy budget).
+        sampled_groups = {'cosmo', 'bias', 'png', 'stoch', 'ap', 'syst'}
+        start_params = {k: self.fiduc[k] for k in self.fiduc.keys() - self.data.keys()
+                         if self.latents.get(k, {}).get('group') in sampled_groups}
         start_params |= {k: post_mesh for k in {'white_mesh'} - self.data.keys()}
         if base:
             return start_params

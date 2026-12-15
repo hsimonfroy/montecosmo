@@ -291,6 +291,20 @@ def plot_coh(ks, coh, *args, log=False, fill:float|list=None, **kwargs):
     return out
 
 
+def plot_transcoh(ks, pow1, trans, coh, *args, 
+                     log=False, fill:float|list=None, axes:list=None, **kwargs):
+    outs = []
+
+    plt.subplot(121) if axes is None else plt.sca(axes[0])
+    out = plot_trans(ks, trans, *args, log=log, fill=fill, **kwargs)
+    outs.append(out)
+
+    plt.subplot(122) if axes is None else plt.sca(axes[1])
+    out = plot_coh(ks, coh, *args, log=log, fill=fill, **kwargs)
+    outs.append(out)
+    return outs
+
+
 def plot_powtranscoh(ks, pow1, trans, coh, *args, 
                      log=False, fill:float|list=None, axes:list=None, **kwargs):
     outs = []

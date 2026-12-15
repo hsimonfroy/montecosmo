@@ -315,6 +315,21 @@ def mse_wave(mesh0, mesh1, box_size, kedges:int|float|list=None, include_corners
     return kcount, kmean, pow
 
 
+def mse_cumwave(mesh0, mesh1, box_size, final_shape=None, kedges:int|float|list=None, include_corners=True):
+    """
+    Compute cumulative mean squared error between mesh0 and mesh1 up to each wave number, in (Mpc/h)^3.
+
+    Return (kmean, sigma2_err(<k)) with sigma2_err(<k) := sum_{|k'|<=k} P_err(k') / N_final,
+    i.e. the final-mesh cell volume times the voxel variance of the error field band-limited to <k,
+    directly comparable to a tracer shot noise 1/nbar. `final_shape` is the analysis mesh shape
+    setting N_final (defaults to the shape of the compared meshes).
+    """
+    kcount, kmean, pow = mse_wave(mesh0, mesh1, box_size, kedges=kedges, include_corners=include_corners)
+    if final_shape is None:
+        final_shape = mesh0.shape if jnp.isrealobj(mesh0) else ch2rshape(mesh0.shape)
+    return kmean, jnp.cumsum(pow * kcount) / np.prod(final_shape)
+
+
 def mean_errorbar(count, std, confidence=0.95, gaussian_approx=False):
     """
     Error bar on mean assuming Gaussian variables.
