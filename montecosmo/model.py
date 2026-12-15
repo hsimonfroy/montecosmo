@@ -10,6 +10,7 @@ from numpyro import sample, deterministic, render_model, handlers, distributions
 from numpyro.infer.util import log_density, compute_log_probs
 import numpy as np
 
+import jax
 from jax import numpy as jnp, random as jr, vmap, tree, grad, debug, lax
 from jax.scipy.spatial.transform import Rotation
 
@@ -27,7 +28,7 @@ from montecosmo.metrics import spectrum, powtranscoh, distr_radial, distr_angula
 from montecosmo.utils import (ysave, yload, h5save, h5load,
                               cgh2rg, rg2cgh, ch2rshape, r2chshape, chreshape, masked2mesh, mesh2masked, scale_shape,
                               nvmap, safe_div, DetruncTruncNorm, DetruncUnif, SinhArcsinh, QuadGaussian, TwoQuadGaussian,
-                              MarginalGaussianScale, rg2cgh2)
+                              MarginalGaussianScale, WhiteFourierGaussian, rg2cgh2)
 from montecosmo.chains import Chains
 
 
@@ -65,11 +66,20 @@ default_config={
         'ap_auto': None, # auto AP vs. parametric AP, if None then no AP
         'register':None, # if None then no data; if str or Path then path to a register HDF5 file
         'n_rbins':None, # if None then set to maximum number of radial bins
-        'lik_type': 'quad_gauss', # poisson, fourier_gauss, quad_gauss
+        'lik_type': 'quad_gauss', # poisson, fourier_gauss, quad_gauss, white_gauss (cut sky, whitened register)
+        'white_edge': 0.9, # white_gauss only: cells with Fejer_N[1_footprint] <= white_edge are not observed
+        'white_kmin': None, # white_gauss only: keep the modes |k| > white_kmin (h/Mpc)
+        'white_kmax': None, # white_gauss only: keep the modes |k| < white_kmax (h/Mpc), e.g. k_Nyq to drop the corners of the cubic band
+        'white_mod_floor': (0.4, 0.15), # white_gauss only: (fmin, tau) softplus floor on the variance modulation 1 + s_ed delta_g
         'bias_type': 'lagrangian', # lagrangian, eulerian
+        'b1_zeff': None, # if not None, light-cone bias evolution around z_eff = b1_zeff, with slopes from latents 'b1p', 'b2p', 'bs2p'
+        'b1_fid_zevol': None, # if not None, fixed reference b1^L(z_eff) of the light-cone evolution of b2, bs2 and PNG biases
+        'add_ic_png': True, # apply the matter PNG to the ICs; if False, it is absorbed into the sampled fNL_bpd = fNL (2 + b_phidelta)
+        'kaiser_band_limit': True, # Kaiser preconditioner and start points: zero signal-to-noise outside the likelihood band
         'marg_se': None, # if not None, (alpha, beta): analytically marginalize s_e (lik_type='shash' only)
         # Latents
         'precond':'kaiser', # real, fourier, kaiser
+        'a_fid': None, # fiducial scale factor of the preconditioner and start points; if None then mean growth over the box
         'latents': {
                 'Omega_m': {'group':'cosmo', 
                             'label':r'{\Omega}_m', 
@@ -548,6 +558,16 @@ class FieldLevelModel(Model):
     # Latents
     precond:str
     latents:dict
+    # Cut sky, light-cone bias, and preconditioning (defaults keep older configs valid)
+    white_edge:float = 0.9
+    white_kmin:None|float = None
+    white_kmax:None|float = None
+    white_mod_floor:tuple = (0.4, 0.15)
+    b1_zeff:None|float = None
+    b1_fid_zevol:None|float = None
+    add_ic_png:bool = True
+    kaiser_band_limit:bool = True
+    a_fid:None|float = None   # a field, so that a value set by a driver is saved and reloaded with the model
 
     def __post_init__(self):
         super().__post_init__()
@@ -587,6 +607,15 @@ class FieldLevelModel(Model):
             n_cells = self.count_mesh.size # works whether fourier or masked
             n_tracers = reg.get('n_tracers', self.count_mesh.sum())
             ngbar = n_tracers / (n_cells * self.cell_length**3) # in galaxy / (Mpc/h)^3
+            self.ngbar_reg = float(ngbar)
+            if self.lik_type == 'white_gauss':
+                # Whitened observable: every object painted with weight nbar^-1/2, plus a unit white noise fill outside the
+                # footprint; mean V S_N[sqrt(nbar) (1 + delta_g)] with sqrt(nbar) band-limited on the paint mesh (sqrt_selec_mesh);
+                # E0 = V S_N[sqrt(nbar)]; observed cells where the Fejer-smoothed footprint white_cov_mesh > white_edge.
+                self.count_mesh = jnp.asarray(reg['white_count_mesh'])
+                self.sqrt_selec_mesh = jnp.asarray(reg['sqrt_selec_mesh'])
+                self.white_E0_mesh = jnp.asarray(reg['white_E0_mesh'])
+                self.white_mask = np.asarray(reg['white_cov_mesh']) > self.white_edge
             self.latents = self.new_latents_from_loc(self.latents, reg['cosmo_fid'] | {'ngbars': ngbar}, update_prior=True)
         elif self.register is None:
             self.lin_kpow = None
@@ -594,6 +623,8 @@ class FieldLevelModel(Model):
             self.count_mesh = None
             self.selec_mesh = np.array(1.)
             self.mask_mesh = None
+            self.ngbar_reg = None
+            assert self.lik_type != 'white_gauss', "white_gauss needs a register with the whitened fields"
         else:
             raise ValueError("register should be None, str, or Path.")
 
@@ -638,16 +669,27 @@ class FieldLevelModel(Model):
         self.groups_ = self._groups(base=False)
         self.labels = self._labels()
 
+        # Exact fast path of evolve() (on-grid reads, 2LPT source reuse, pruning of zero operators, fiducial growth tables).
+        # Not a config entry: set False only to compare with the plain path.
+        self._fast_evolve = True
+
         # Fiducial quantities
         self.fiduc = self._fiduc()
         self.count_fid = self.fiduc['ngbars'].mean() * self.cell_length**3
         self.cosmo_fid = get_cosmology(**self.fiduc)
         _, a = los_scalefactor_mesh(self.box_center, self.box_rot, self.box_size, self.final_shape,
                                 self.cosmo_fid, self.a_obs, self.curved_sky)
-        self.a_fid = g2a(self.cosmo_fid, jnp.mean(a2g(self.cosmo_fid, a)))
+        # Always evaluated here: besides the default a_fid, it fills the growth tables cached in cosmo_fid outside any trace
+        a_mean = float(g2a(self.cosmo_fid, jnp.mean(a2g(self.cosmo_fid, a))))
+        if self.a_fid is None:
+            self.a_fid = a_mean
         los = safe_div(self.box_center, np.linalg.norm(self.box_center))
         self.los_fid = self.box_rot.apply(los, inverse=True) # cell los
         self.selec_fid = (self.selec_mesh**2).mean()**.5 / self.selec_mesh.mean()
+        if self.lik_type == 'white_gauss':
+            self.white_mod_floor = tuple(float(v) for v in self.white_mod_floor)
+            # Fixed white-noise draw, filtered by the noise spectrum to fill the unobserved cells (utils.WhiteFourierGaussian)
+            self._white_z_pad = jnp.asarray(np.random.default_rng(20261205).standard_normal(self.final_shape))
 
         # TODO: cell_length_init, cell_length_final, count_fid_init, count_fid_final 
 
@@ -691,6 +733,10 @@ class FieldLevelModel(Model):
             tup += ({k: deterministic(k, v) for k, v in dic.items()},) # register base params
         cosmo, bias, png, stoch, ap, syst = tup
         cosmology = get_cosmology(**cosmo)
+        if (self._fast_evolve
+                and not isinstance(cosmo['Omega_m'], jax.core.Tracer)
+                and float(cosmo['Omega_m']) == float(self.fiduc['Omega_m'])):
+            cosmology._workspace = dict(self.cosmo_fid._workspace) # fixed cosmology: reuse the fiducial growth tables
 
         # if 'b1' in bias:
         #     bias['b1'] = self.reparam_b1(bias['b1'], cosmo['sigma8'], eulerian=False)
@@ -724,7 +770,8 @@ class FieldLevelModel(Model):
         cosmology, bias, png, stoch, ap, syst, init = params
 
         init_mesh = white2lin(cosmology, init['white_mesh'], self.init_shape, self.box_size, self.lin_kpow)
-        png = fNL_bias(png, bias, png_type=self.png_type, bias_type=self.bias_type)
+        png = fNL_bias(png, bias, png_type=self.png_type, bias_type=self.bias_type, add_ic_png=self.add_ic_png)
+        a_eff = None if self.b1_zeff is None else 1. / (1. + self.b1_zeff)
 
         if self.evolution=='kaiser':
             los, a = los_scalefactor_mesh(self.box_center, self.box_rot, self.box_size, self.evol_shape,
@@ -790,28 +837,52 @@ class FieldLevelModel(Model):
             #     init_mesh = chreshape(init_mesh, r2chshape(self.evol_shape))
 
             init_mesh = chreshape(init_mesh, r2chshape(self.evol_shape))
+            # Fast path: particles on the mesh nodes are read by reshape, and the 2LPT source is taken from the bias operators
+            # (same Gaussian field only without IC PNG; isotropic cells for the Hessian identity)
+            on_grid = bool(self._fast_evolve and tuple(self.ptcl_shape) == tuple(self.evol_shape))
+            cell_len_evol = np.divide(self.box_size, self.evol_shape)
+            reuse_delta2 = bool(self._fast_evolve and self.bias_type == 'lagrangian' and self.evolution == 'lpt'
+                                and self.lpt_order == 2 and not self.add_ic_png
+                                and np.allclose(cell_len_evol, cell_len_evol[0], rtol=1e-12))
+            delta2_lpt = None
             if self.bias_type == 'lagrangian':
+                # Skip the third-order and primordial higher-derivative operators when their biases are fixed to zero
+                is_active = lambda v: isinstance(v, jax.core.Tracer) or bool(np.any(np.asarray(v) != 0))
+                include_o3 = not self._fast_evolve or (any(is_active(bias[k]) for k in ('b3', 'bds2', 'bs3'))
+                                                       or any(is_active(png[k]) for k in ('fNL_bpd2', 'fNL_bps2')))
+                include_bn2p = not self._fast_evolve or is_active(png['fNL_bn2p'])
                 # Lagrangian bias expansion weights (based on initial particules positions)
-                lbe_weights, dvel, phi = lagrangian_bias(cosmology, pos, a, self.box_size, init_mesh, bias, png,
-                                                    png_type=self.png_type, kpow=self.lin_kpow, read_order=1)
+                lb_out = lagrangian_bias(cosmology, pos, a, self.box_size, init_mesh, bias, png,
+                                         png_type=self.png_type, kpow=self.lin_kpow, read_order=1,
+                                         a_eff=a_eff, b1_fid_zevol=self.b1_fid_zevol, on_grid=on_grid,
+                                         include_o3=include_o3, include_bn2p=include_bn2p, return_delta2_lpt=reuse_delta2)
+                if reuse_delta2:
+                    lbe_weights, dvel, phi, delta2_lpt = lb_out
+                else:
+                    lbe_weights, dvel, phi = lb_out
             elif self.bias_type == 'eulerian':
                 # Gaussian primordial potential read in Lagrangian space, advected by the paint below
                 phi = jnp.fft.irfftn(lin2phi(cosmology, init_mesh, self.box_size, kpow=self.lin_kpow))
-                phi_pos = read(pos, phi, order=1)
+                phi_pos = phi.reshape(-1) if on_grid else read(pos, phi, order=1)
                 dvel = 0. # bnpar applies as a (k.los)^2 term in eulerian_bias
 
 
-            if self.png_type is not None:
+            if self.png_type is not None and self.add_ic_png:
                 init_mesh = add_png(cosmology, png['fNL'], init_mesh, self.box_size, kpow=self.lin_kpow)
                 init_mesh = chreshape(chreshape(init_mesh, r2chshape(self.init_shape)), r2chshape(self.evol_shape))
 
             if self.evolution=='lpt':
                 # NOTE: lpt assumes given mesh is at a=1
-                cosmology._workspace = {} # HACK: force recompute by jaxpm cosmo to get g2, f2 => TODO: add g2, f2 to jaxcosmo
+                # HACK: force recompute by jaxpm cosmo to get g2, f2 => TODO: add g2, f2 to jaxcosmo
+                # (growth tables already holding g2, e.g. the fiducial ones, are kept)
+                gf_cache = cosmology._workspace.get('background.growth_factor', None)
+                if gf_cache is None or 'g2' not in gf_cache:
+                    cosmology._workspace.pop('background.growth_factor', None)
                 dpos, vel = lpt(cosmology, init_mesh, pos=pos, a=a, lpt_order=self.lpt_order, 
-                                read_order=1, grad_fd=np.inf, lap_fd=np.inf)
+                                read_order=1, grad_fd=np.inf, lap_fd=np.inf, on_grid=on_grid, delta2_mesh=delta2_lpt)
                 pos += dpos
-                pos, vel = deterministic('lpt_ptcl', jnp.array((pos, vel)))
+                if not self._fast_evolve:
+                    pos, vel = deterministic('lpt_ptcl', jnp.array((pos, vel)))
 
             elif self.evolution=='nbody':
                 cosmology._workspace = {} # HACK: force recompute by jaxpm cosmo to get g2, f2 => TODO: add g2, f2 to jaxcosmo
@@ -898,6 +969,39 @@ class FieldLevelModel(Model):
             # posit_fn = lambda x: jnp.maximum(x, 1e-9)
             # posit_fn = lambda x: jnp.log(1 + jnp.exp(x))
             posit_fn = lambda x: jnp.abs(x)
+
+            if self.lik_type == 'white_gauss':
+                # Cut sky, whitened register (objects weighted by nbar^-1/2, white noise filled outside the footprint):
+                # Gaussian with variance V (s_e + s_k2e k^2) per Fourier mode (s_e = 1: Poisson), modulated in real space by
+                # 1 + s_ed delta_g on the observed cells, on the modes white_kmin < |k| < white_kmax, the unobserved cells filled
+                # with a fixed draw of the stationary noise (utils.WhiteFourierGaussian). The amplitude ngbars / ngbar_reg
+                # scales the mean only.
+                V = self.cell_length**3
+                amp = jnp.mean(syst['ngbars']) / self.ngbar_reg
+                kvec = rfftk(self.final_shape, self.box_size) # in h/Mpc
+                k2 = sum(ki**2 for ki in kvec)
+                var_k = posit_fn(stoch['s_e'] + stoch['s_k2e'] * k2) * temp
+                kmask = None
+                if self.white_kmax is not None:
+                    kmask = (k2 < self.white_kmax**2)
+                if self.white_kmin is not None:
+                    kmin_mask = (k2 > self.white_kmin**2)
+                    kmask = kmin_mask if kmask is None else (kmask & kmin_mask)
+                pad_noise = jnp.fft.irfftn(jnp.fft.rfftn(self._white_z_pad) * jnp.sqrt(V * var_k), s=self.final_shape)
+
+                loc0 = V * jnp.fft.irfftn(chreshape(jnp.fft.rfftn(gxy_mesh * self.sqrt_selec_mesh), r2chshape(self.final_shape)), 
+                                          s=self.final_shape)
+                loc = deterministic('white_mean_mesh', amp * loc0)
+                # Variance modulation by the model density contrast, band-limited as the residual, with a smooth floor
+                dloc0 = loc0 - self.white_E0_mesh
+                if kmask is not None:
+                    dloc0 = jnp.fft.irfftn(jnp.fft.rfftn(dloc0) * kmask, s=self.final_shape)
+                delta = safe_div(dloc0, self.white_E0_mesh)
+                fmin, tau = self.white_mod_floor
+                mod = fmin + tau * jnp.logaddexp(0., (1. + stoch['s_ed'] * delta - fmin) / tau)
+                mod = jnp.where(self.white_mask, mod, 1.)
+                count_mesh = sample('count_mesh', WhiteFourierGaussian(loc, var_k, self.white_mask, V, mod, kmask, pad_noise=pad_noise))
+                return count_mesh
 
             intens_mesh = jnp.fft.irfftn(chreshape(jnp.fft.rfftn(gxy_mesh * self.selec_mesh), r2chshape(self.final_shape)))
             intens_mesh = mesh2masked(intens_mesh, self.mask_mesh)
@@ -1186,9 +1290,27 @@ class FieldLevelModel(Model):
             dic[name+'_'] = samp
         return dic
 
+    def _kaiser_in_band(self):
+        """
+        Boolean mask on rfftk(init_shape, box_size) of the modes seen by the likelihood: inside the final mesh band, and
+        within white_kmin < |k| < white_kmax for lik_type='white_gauss'.
+        """
+        kvec = rfftk(self.init_shape, self.box_size)
+        in_band = np.ones(np.shape(kvec[0] + kvec[1] + kvec[2]), dtype=bool)
+        for ki, n, l in zip(kvec, self.final_shape, self.box_size):
+            in_band = in_band & (np.abs(np.asarray(ki)) < np.pi * n / l)
+        if self.lik_type == 'white_gauss':
+            k2 = sum(np.asarray(ki)**2 for ki in kvec)
+            if self.white_kmax is not None:
+                in_band = in_band & (k2 < self.white_kmax**2)
+            if self.white_kmin is not None:
+                in_band = in_band & (k2 > self.white_kmin**2)
+        return jnp.asarray(in_band)
+
     def _precond_scale_and_transfer(self):
         """
         Return scale and transfer fields for white field preconditioning.
+        With kaiser_band_limit, the modes unseen by the likelihood get zero signal-to-noise, hence the prior scale.
         """
         if self.precond in ['real', 'fourier']:
             scale = jnp.ones(self.init_shape)
@@ -1200,7 +1322,10 @@ class FieldLevelModel(Model):
             pmesh_fid = lin_power_mesh(self.cosmo_fid, self.init_shape, self.box_size)
             pmesh_fid *= np.divide(self.init_shape, self.box_size).prod() # power in cell units
             var_fid = self.fiduc['s_e'] / (self.count_fid * self.selec_fid)
-            scale = (1 + boost_fid**2 / var_fid * pmesh_fid)**.5
+            snr = boost_fid**2 / var_fid * pmesh_fid
+            if self.kaiser_band_limit:
+                snr = jnp.where(self._kaiser_in_band(), snr, 0.)
+            scale = (1 + snr)**.5
 
         else:
             raise ValueError(f"Unknown preconditioning type: {self.precond}")
@@ -1334,6 +1459,10 @@ class FieldLevelModel(Model):
         """
         Count mesh to delta mesh, by imposing global integral constraint.
         """
+        if self.lik_type == 'white_gauss':
+            # whitened counts (weights nbar^-1/2): contrast y - V S_N[sqrt(nbar)] on the observed cells, i.e. weight sqrt(nbar)
+            m, E0 = self.white_mask, self.white_E0_mesh
+            return jnp.where(m, mesh - E0, 0.) / (jnp.where(m, E0, 0.)**2).mean()**.5
         if self.lik_type == 'fourier_gauss':
             mesh = jnp.fft.irfftn(rg2cgh(mesh))
         else:
@@ -1519,11 +1648,19 @@ class FieldLevelModel(Model):
         
         # Reshape in Fourier domain in case observed field shape != initial field shape
         delta_obs = chreshape(delta_obs, r2chshape(self.init_shape))
+        if self.kaiser_band_limit:
+            delta_obs = jnp.where(self._kaiser_in_band(), delta_obs, 0.)
 
         b1E_fid = b1_L2E(self.fiduc['b1'])
         var_fid = self.fiduc['s_e'] / (self.count_fid * self.selec_fid)
         means, stds = kaiser_posterior(delta_obs, self.cosmo_fid, self.a_fid, self.box_size, 
                                        var_noise=var_fid, b1E=b1E_fid, los=self.los_fid)
+        if self.kaiser_band_limit:
+            # modes unseen by the likelihood start from a prior draw
+            pmesh = lin_power_mesh(self.cosmo_fid, self.init_shape, self.box_size) * np.divide(self.init_shape, self.box_size).prod()
+            in_band = self._kaiser_in_band()
+            means = jnp.where(in_band, means, 0.)
+            stds = jnp.where(in_band, stds, pmesh**.5)
         
         # HACK: rg2cgh has absurd problem with vmaped random arrays in CUDA11, so rely on rg2cgh2 until fully moved to CUDA12.
         # post_mesh = rg2cgh2(jr.normal(seed, ch2rshape(means.shape)))

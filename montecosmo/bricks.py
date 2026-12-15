@@ -345,7 +345,9 @@ def samp2base_mesh(init:dict, precond, transfer, inv=False, temp=1.) -> dict:
 # Bias #
 ########
 def lagrangian_bias(cosmo:Cosmology, pos, a, box_size, lin_mesh, bias, png, 
-                       png_type=None, kpow=None, read_order:int=2):
+                       png_type=None, kpow=None, read_order:int=2, a_eff=None, b1_fid_zevol=None,
+                       on_grid:bool=False, include_o3:bool=True, include_bn2p:bool=True,
+                       return_delta2_lpt:bool=False):
     """
     Return Lagrangian bias expansion weights as in 
     [Assassi+2015](https://arxiv.org/pdf/1510.03723), 
@@ -356,6 +358,21 @@ def lagrangian_bias(cosmo:Cosmology, pos, a, box_size, lin_mesh, bias, png,
         w = 1 + b_1 \\delta_L + b_2 \\left(\\delta_L^2 - \\braket{\\delta_L^2}\\right) 
         + b_{s^2} \\left(s^2 - \\braket{s^2}\\right) + b_{\\nabla^2} \\nabla^2 \\delta_L
         + b_{\\phi} f_\\mathrm{NL} \\phi + b_{\\phi \\delta} f_\\mathrm{NL} (\\phi \\delta_L - \\braket{\\phi \\delta_L})
+
+    The mean of each quadratic operator is subtracted per particle growth, <O_0> D(z)^n, with <O_0> the empirical
+    mean of the z=0 operator, so that each redshift shell of a light cone is mean-free.
+
+    Light-cone bias evolution, when the effective scale factor `a_eff` is given (fixed slopes bias['b1p', 'b2p', 'bs2p']):
+        b_1^L(z) = b_1 + b_1' [(1+z)^2 - (1+z_eff)^2],
+        b_2^L(z) = b_2 + b_2' [(b_1^L(z))^2 - (b_1^L(z_eff))^2],
+        b_{s^2}^L(z) = b_{s^2} + b_{s^2}' [(b_1^L(z))^2 - (b_1^L(z_eff))^2],
+    with b_1^L(z_eff) = `b1_fid_zevol` if given, else the sampled b_1. The PNG biases follow the universal mass function,
+    b_phi = 2 delta_c (b_1 - p + 1) and b_phidelta = 2 (delta_c b_2 - b_1), at the fNL given by fNL b_phi(z_eff).
+
+    `on_grid`: particles sit on the mesh nodes (fields are read by reshape). `include_o3` and `include_bn2p` skip
+    the third-order and primordial higher-derivative operators when their biases are zero.
+    `return_delta2_lpt`: also return the 2LPT source sum_{i<j}(h_ii h_jj - h_ij^2) = delta^2/3 - s^2/2, built from
+    the same Hessian FFTs, so that 2LPT does not recompute them.
     """    
     # XXX: Smooth field to mitigate negative weights or use gaussian lagrangian biases?
     b1 = bias['b1'] # 1st
@@ -369,107 +386,135 @@ def lagrangian_bias(cosmo:Cosmology, pos, a, box_size, lin_mesh, bias, png,
 
     # Compute utils
     delta = jnp.fft.irfftn(lin_mesh)
+    a_ptcl = jnp.squeeze(a)
     growths = a2g(cosmo, a)
+    g_sq = growths.squeeze()
     mesh_shape = delta.shape
     kvec = rfftk(mesh_shape, box_size) # in h/Mpc
     kmesh = sum(ki**2 for ki in kvec)**.5
+    _read_ptcl = (lambda m: m.reshape(-1)) if on_grid else (lambda m: read(pos, m, read_order))
+
+    # Light-cone evolution of b_1, b_2, b_s2 from z_eff
+    db1 = db2 = dbs2 = 0.
+    if a_eff is not None:
+        dz2 = (1.0 / jnp.maximum(a_ptcl, 0.20))**2 - (1.0 / a_eff)**2
+        db1 = bias['b1p'] * dz2
+        b1_ref = b1 if b1_fid_zevol is None else b1_fid_zevol
+        db1sq = db1 * (2.0 * b1_ref + db1)
+        if 'b2p' in bias:
+            db2 = bias['b2p'] * db1sq
+        if 'bs2p' in bias:
+            dbs2 = bias['bs2p'] * db1sq
 
     # Init weights
     weights = 1.
-    
-    # Apply b1, local term
-    delta_pos = read(pos, delta, read_order) * growths.squeeze()
-    weights += b1 * delta_pos
 
-    # Apply b2, local term
+    # Apply b1 and b2, local terms
+    delta0_pos = _read_ptcl(delta)
+    delta_pos = delta0_pos * g_sq
     delta2_pos = delta_pos**2
-    sigma2 = delta2_pos.mean()
+    sigma2 = (delta0_pos**2).mean() * g_sq**2
     # delta2_pos -= sigma2 * (1 + 4 * fNL * phi_pos) # if expansion is based on PNGed fields
     delta2_pos -= sigma2
-    weights += b2 * delta2_pos / 2
-    # debug.print('delta2_pos mean {mean} std {std}', mean=delta2_pos.mean(), std=delta2_pos.std())
+    weights += (b1 + db1) * delta_pos + (b2 + db2) * delta2_pos / 2
 
     # Employ 5 FFTs to compute shear
     pot = lin_mesh * invlaplace_hat(kvec)
     shear = {}
-    for i in range(2): # i = 0,1
+    for i in range(2):
         nabi = gradient_hat(kvec, i)
         shear[(i, i)] = jnp.fft.irfftn(nabi**2 * pot - lin_mesh / 3)
-        for j in range(i+1, 3): # j = i+1 to 2
+        for j in range(i+1, 3):
             nabj = gradient_hat(kvec, j)
             shear[(i, j)] = jnp.fft.irfftn(nabi * nabj * pot)
     shear[(2, 2)] = -(shear[(0, 0)] + shear[(1, 1)]) # use traceless condition
-    a, b, c = shear[(0, 0)], shear[(1, 1)], shear[(2, 2)]
-    d, e, f = shear[(0, 1)], shear[(0, 2)], shear[(1, 2)]
+    sa, sb, sc = shear[(0, 0)], shear[(1, 1)], shear[(2, 2)]
+    sd, se, sf = shear[(0, 1)], shear[(0, 2)], shear[(1, 2)]
 
     # Apply bshear2, non-local term
-    shear2 = a**2 + b**2 + c**2 + 2*(d**2 + e**2 + f**2)
-    shear2_pos = read(pos, shear2, read_order) * growths.squeeze()**2
+    shear2 = sa**2 + sb**2 + sc**2 + 2*(sd**2 + se**2 + sf**2)
+    shear20_pos = _read_ptcl(shear2)
+    shear2_pos = shear20_pos * g_sq**2
     # shear2_pos -= 2 / 3 * sigma2 * (1 + 4 * fNL * phi_pos) # if expansion is based on PNGed fields
-    shear2_pos -= 2 / 3 * sigma2 # <s^2> = 2/3 <delta^2>
-    weights += bs2 * shear2_pos
+    shear2_pos -= shear20_pos.mean() * g_sq**2 # empirical <s_0^2> (= 2/3 <delta_0^2> in expectation)
+    weights += (bs2 + dbs2) * shear2_pos
 
-    # Apply b3, local term
-    delta3_pos = delta_pos**3
-    # delta3_pos -= 3 * sigma2 * delta_pos * (1 + 4 * fNL * phi_pos) # if expansion is based on PNGed fields
-    delta3_pos -= 3 * sigma2 * delta_pos
-    weights += b3 * delta3_pos / 6
+    if include_o3:
+        # Apply b3, local term
+        delta3_pos = delta_pos**3
+        # delta3_pos -= 3 * sigma2 * delta_pos * (1 + 4 * fNL * phi_pos) # if expansion is based on PNGed fields
+        delta3_pos -= 3 * sigma2 * delta_pos
+        weights += b3 * delta3_pos / 6
 
-    # Apply bdeltashear2, non-local term
-    delta_shear2_pos = delta_pos * shear2_pos
-    # delta_shear2_pos -= 2 / 3 * sigma2 * delta_pos # if shear2_pos not already renormalized
-    weights += bds2 * delta_shear2_pos
+        # Apply bdeltashear2, non-local term
+        delta_shear2_pos = delta_pos * shear2_pos
+        # delta_shear2_pos -= 2 / 3 * sigma2 * delta_pos # if shear2_pos not already renormalized
+        weights += bds2 * delta_shear2_pos
 
-    # Apply bshear3, non-local term
-    shear3 = 3 * (a*(b*c - f**2) - d*(d*c - e*f) + e*(d*f - b*e)) # = 3 det(shear), using Sarrus rule 3 \diags - 3 /diags
-    shear3_pos = read(pos, shear3, read_order) * growths.squeeze()**3
-    weights += bs3 * shear3_pos
+        # Apply bshear3, non-local term
+        shear3 = 3 * (sa*(sb*sc - sf**2) - sd*(sd*sc - se*sf) + se*(sd*sf - sb*se)) # = 3 det(shear), using Sarrus rule 3 \diags - 3 /diags
+        shear3_pos = _read_ptcl(shear3) * g_sq**3
+        weights += bs3 * shear3_pos
 
     # Apply bnabla2, higher-derivative term
     delta_nab2 = jnp.fft.irfftn( - kmesh**2 * lin_mesh)
-    delta_nab2_pos = read(pos, delta_nab2, read_order) * growths.squeeze()
+    delta_nab2_pos = _read_ptcl(delta_nab2) * g_sq
     weights += bn2 * delta_nab2_pos
 
     if png_type is not None:
         trans_phi2delta = trans_phi2delta_interp(cosmo, kpow=kpow)(kmesh)
         phi = jnp.fft.irfftn(safe_div(lin_mesh, trans_phi2delta))
 
+        # Light-cone evolution of the PNG biases, at fixed fNL
+        if a_eff is not None:
+            delta_c = 1.686
+            fNL = png['fNL_bp'] / b_phi(b1_ref, pp=png['pp'])
+            fNL_bp = fNL_bp + fNL * 2 * delta_c * db1
+            fNL_bpd = fNL_bpd + fNL * (2 * delta_c * db2 - 2 * db1)
+
         # Apply bphi, primordial local term
-        phi_pos = read(pos, phi, read_order)
+        phi_pos = _read_ptcl(phi)
         weights += fNL_bp * phi_pos
         
         # Apply bphidelta, primordial local term
         phi_delta_pos = phi_pos * delta_pos
-        sigma_pd = phi_delta_pos.mean()
+        sigma_pd = (phi_pos * delta0_pos).mean() * g_sq
         phi_delta_pos -= sigma_pd
         weights += fNL_bpd * phi_delta_pos
 
-        # Apply bphidelta2, primordial local term
-        phi_delta2_pos = phi_pos * delta2_pos
-        # phi_delta2_pos -= sigma2 * phi_pos + 2 * sigma_pd * delta_pos # if delta2_pos not already renormalized
-        phi_delta2_pos -= 2 * sigma_pd * delta_pos
-        weights += fNL_bpd2 * phi_delta2_pos
+        if include_o3:
+            # Apply bphidelta2, primordial local term
+            phi_delta2_pos = phi_pos * delta2_pos
+            # phi_delta2_pos -= sigma2 * phi_pos + 2 * sigma_pd * delta_pos # if delta2_pos not already renormalized
+            phi_delta2_pos -= 2 * sigma_pd * delta_pos
+            weights += fNL_bpd2 * phi_delta2_pos
 
-        # Apply bphishear2, primordial non-local term
-        phi_shear2_pos = phi_pos * shear2_pos
-        # phi_shear2_pos -= 2 / 3 * sigma2 * phi_pos # if shear2_pos not already renormalized
-        weights += fNL_bps2 * phi_shear2_pos
+            # Apply bphishear2, primordial non-local term
+            phi_shear2_pos = phi_pos * shear2_pos
+            # phi_shear2_pos -= 2 / 3 * sigma2 * phi_pos # if shear2_pos not already renormalized
+            weights += fNL_bps2 * phi_shear2_pos
 
-        # Apply bnabla2phi, primordial higher-derivative term
-        phi_nab2 = jnp.fft.irfftn( - kmesh**2 * safe_div(lin_mesh, trans_phi2delta))
-        phi_nab2_pos = read(pos, phi_nab2, read_order)
-        weights += fNL_bn2p * phi_nab2_pos
+        if include_bn2p:
+            # Apply bnabla2phi, primordial higher-derivative term
+            phi_nab2 = jnp.fft.irfftn( - kmesh**2 * safe_div(lin_mesh, trans_phi2delta))
+            phi_nab2_pos = _read_ptcl(phi_nab2)
+            weights += fNL_bn2p * phi_nab2_pos
     else: 
         phi = 0. ###XXX
 
     # Compute separately bnablapar, higher-derivative velocity term 
     # similar but better than a (kmu)^2 delta higher-derivative term.
     delta_nabpar_pos = jnp.stack([
-                read(pos, jnp.fft.irfftn(gradient_hat(kvec, i) * lin_mesh), read_order) 
+                _read_ptcl(jnp.fft.irfftn(gradient_hat(kvec, i) * lin_mesh))
                 for i in range(len(kvec))], axis=-1) # in h/Mpc 
     dvel = bnpar * delta_nabpar_pos * growths
 
+    if return_delta2_lpt:
+        delta2_lpt = (1.0 / 3.0) * delta**2 - 0.5 * shear2
+        return weights, dvel, phi, delta2_lpt
     return weights, dvel, phi
+
+
 
 def b1_L2E(b1):
     return 1 + b1
@@ -516,7 +561,7 @@ def b_phi_delta(b1, b2, delta_c=1.686):
     # bpdE = bp + bpd / 2 = bpE + dc (b2E - 8/21 (b1E - 1)) - (b1E - 1)
     return 2 * (delta_c * b2 - b1)
 
-def fNL_bias(png, bias, png_type=None, bias_type='lagrangian'):
+def fNL_bias(png, bias, png_type=None, bias_type='lagrangian', add_ic_png=True):
     fNL, fNL_bp, fNL_bpd = png['fNL'], png['fNL_bp'], png['fNL_bpd']
     b1, b2 = bias['b1'], bias['b2']
 
@@ -532,7 +577,9 @@ def fNL_bias(png, bias, png_type=None, bias_type='lagrangian'):
         #   (coefficient ~2 verified independent of b1 by FD operator regression at N32).
         # - eulerian: the expansion is based on the PNGed evolved field, so the squeezed matter
         #   coupling comes with b1E -> sampling fNL_bpd + 2*b1E*fNL (coefficient to be FD-verified).
-        fNL_bpd = fNL_bpd - 2 * fNL * (b1_L2E(b1) if bias_type == 'eulerian' else 1.) # XXX
+        # When add_ic_png=False, the displacement is Gaussian, so the sampled fNL_bpd directly is fNL*(2 + b_phidelta).
+        if add_ic_png:
+            fNL_bpd = fNL_bpd - 2 * fNL * (b1_L2E(b1) if bias_type == 'eulerian' else 1.) # XXX
 
     png['fNL_bp'], png['fNL_bpd'] = fNL_bp, fNL_bpd
     return png
@@ -640,14 +687,14 @@ def eulerian_bias(matter_mesh, phi_mesh, box_size,
 ##############################
 def regular_pos(mesh_shape:tuple, ptcl_shape:tuple=None):
     """
-    Return regularly spaced positions in cell coordinates.
+    Return regularly spaced positions in cell coordinates (generated on-device,
+    avoiding baking a multi-hundred-MB NumPy constant into the compiled XLA CUBIN).
     """
     if ptcl_shape is None:
         ptcl_shape = mesh_shape
 
-    pos = [np.linspace(0, m, p, endpoint=False) for m, p in zip(mesh_shape, ptcl_shape)]
-    pos = jnp.stack(np.meshgrid(*pos, indexing='ij'), axis=-1).reshape(-1, 3)
-    # NOTE: pos must be cast to jnp.array
+    pos = [jnp.linspace(0., float(m), int(p), endpoint=False) for m, p in zip(mesh_shape, ptcl_shape)]
+    pos = jnp.stack(jnp.meshgrid(*pos, indexing='ij'), axis=-1).reshape(-1, 3)
     return pos
 
 def unif_pos(mesh_shape:tuple, ptcl_shape:tuple=None, seed=42):
@@ -793,8 +840,8 @@ def los_scalefactor_pos(pos, box_center, box_rot:Rotation, box_size, mesh_shape,
     """
     pos = cell2phys_pos(pos, box_center, box_rot, box_size, mesh_shape)
     if curved_sky:
-        los = safe_div(pos, jnp.linalg.norm(pos, axis=-1, keepdims=True))
         rpos = jnp.linalg.norm(pos, axis=-1, keepdims=True)
+        los = safe_div(pos, rpos)
     else:
         los = safe_div(box_center, np.linalg.norm(box_center))
         rpos = jnp.abs((pos * los).sum(-1, keepdims=True))

@@ -2,6 +2,7 @@ from functools import partial
 from itertools import product
 import numpy as np
 
+import jax
 from jax import numpy as jnp, tree, debug, lax
 from jax_cosmo import Cosmology, background
 from jax_cosmo.scipy.ode import odeint
@@ -362,38 +363,80 @@ def optim_kcut(oversamp, safety=0.98):
     """
     return safety * jnp.pi * (2 - 1 / oversamp)
 
-def paint(pos, shape:tuple, weights=1., order:int=2, kernel_type='rectangular', oversamp=1.):
-    """
-    Paint the positions onto a mesh of given shape. 
-    """
+def _paint_kernel(order, kernel_type, oversamp):
+    if kernel_type == 'rectangular':
+        return lambda s: rectangular(s, order)
+    elif kernel_type == 'kaiser_bessel':
+        return lambda s: kaiser_bessel(s, order, optim_kcut(oversamp))
+    raise ValueError(f"Unknown kernel type: {kernel_type}")
+
+
+def _paint_shifts(pos, order, ndim):
     dtype = 'int16' # int16 -> +/- 32_767, trkl
-    shape = np.asarray(shape, dtype=dtype)
-    mesh = jnp.zeros(shape)
-    def wrap(idx):
-        return idx % shape
-    
     id0 = (jnp.round if order % 2 else jnp.floor)(pos).astype(dtype)
     ishifts = np.arange(order) - (order - 1) // 2
-    ishifts = np.array(list(product(* len(shape) * (ishifts,))), dtype=dtype)
+    ishifts = np.array(list(product(* ndim * (ishifts,))), dtype=dtype)
+    return id0, ishifts
 
-    if kernel_type == 'rectangular':
-        kernel = lambda s: rectangular(s, order)
-    elif kernel_type == 'kaiser_bessel':
-        kernel = lambda s: kaiser_bessel(s, order, optim_kcut(oversamp))
-    else:
-        raise ValueError(f"Unknown kernel type: {kernel_type}")
-        
+
+def _paint_fwd_mesh(pos, weights, shape, order, kernel_type, oversamp):
+    shape_ = np.asarray(shape, dtype='int16')
+    kernel = _paint_kernel(order, kernel_type, oversamp)
+    id0, ishifts = _paint_shifts(pos, order, len(shape))
+
     def step(carry, ishift):
         idx = id0 + ishift
-        idx, ker = wrap(idx), kernel(idx - pos).prod(-1)
-
-        # idx = jnp.unstack(idx, axis=-1)
+        idx, ker = idx % shape_, kernel(idx - pos).prod(-1)
         idx = tuple(jnp.moveaxis(idx, -1, 0)) # TODO: JAX >= 0.4.28 for unstack
         carry = carry.at[idx].add(weights * ker)
         return carry, None
 
-    mesh = lax.scan(step, mesh, ishifts)[0]
-    return mesh
+    return lax.scan(step, jnp.zeros(shape), ishifts)[0]
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5))
+def _paint(pos, weights, shape, order, kernel_type, oversamp):
+    return _paint_fwd_mesh(pos, weights, shape, order, kernel_type, oversamp)
+
+def _paint_fwd(pos, weights, shape, order, kernel_type, oversamp):
+    return _paint_fwd_mesh(pos, weights, shape, order, kernel_type, oversamp), (pos, weights)
+
+def _paint_bwd(shape, order, kernel_type, oversamp, res, g):
+    """
+    Backward pass recomputing the kernel shift by shift, without storing per-shift residuals (autodiff of the
+    scatter scan stores them all: 36 GB and 5x the CIC time for TSC on 2.6e6 particles, LOG 2026-11-27).
+    d/dw_i = sum_s g[idx_s] K_s; d/dpos_ia = -w_i sum_s g[idx_s] K'(s_a) prod_{b != a} K(s_b), s = idx - pos.
+    """
+    pos, weights = res
+    shape_ = np.asarray(shape, dtype='int16')
+    kernel = _paint_kernel(order, kernel_type, oversamp)
+    id0, ishifts = _paint_shifts(pos, order, len(shape))
+    ndim = len(shape)
+
+    def step(carry, ishift):
+        dw, dpos = carry
+        idx = id0 + ishift
+        sep = idx - pos
+        ker, dker = jax.jvp(kernel, (sep,), (jnp.ones_like(sep),)) # per axis, elementwise
+        gv = g[tuple(jnp.moveaxis(idx % shape_, -1, 0))]
+        dw = dw + gv * ker.prod(-1)
+        others = jnp.stack([jnp.prod(jnp.concatenate([ker[..., :a], ker[..., a + 1:]], -1), -1) for a in range(ndim)], -1)
+        dpos = dpos - (gv * weights)[..., None] * dker * others
+        return (dw, dpos), None
+
+    dw, dpos = lax.scan(step, (jnp.zeros(pos.shape[:-1], dtype=g.dtype), jnp.zeros(pos.shape, dtype=g.dtype)), ishifts)[0]
+    return dpos.astype(pos.dtype), dw.astype(jnp.result_type(weights))
+
+_paint.defvjp(_paint_fwd, _paint_bwd)
+
+
+def paint(pos, shape:tuple, weights=1., order:int=2, kernel_type='rectangular', oversamp=1.):
+    """
+    Paint the positions onto a mesh of given shape. 
+    """
+    shape = tuple(int(n) for n in shape)
+    weights = jnp.broadcast_to(jnp.asarray(weights, dtype=jnp.result_type(pos, float)), pos.shape[:-1])
+    return _paint(pos, weights, shape, int(order), kernel_type, float(oversamp))
 
 def read(pos, mesh:jnp.ndarray, order:int=2, kernel_type='rectangular', oversamp=1.):
     """
@@ -581,7 +624,8 @@ def nufft(pos, final_shape:tuple, paint_shape:tuple|float=None, weights=1.,
 # Forces #
 ##########
 def pm_forces(pos, mesh:tuple|jnp.ndarray, read_order:int=2, 
-              paint_deconv:bool=False, grad_fd=np.inf, lap_fd=np.inf, kcut=np.inf):
+              paint_deconv:bool=False, grad_fd=np.inf, lap_fd=np.inf, kcut=np.inf,
+              on_grid:bool=False):
     """
     Compute gravitational forces on particles using a PM scheme
     """
@@ -600,11 +644,15 @@ def pm_forces(pos, mesh:tuple|jnp.ndarray, read_order:int=2,
 
     # Employ 3 FFTs
     # NOTE: for regularly spaced positions, reading with paint_order=2 <=> paint_order=1
+    if on_grid:
+        return jnp.stack([jnp.fft.irfftn(- gradient_hat(kvec, i, grad_fd) * pot).reshape(-1)
+                          for i in range(len(kvec))], axis=-1)
     return jnp.stack([read(pos, jnp.fft.irfftn(- gradient_hat(kvec, i, grad_fd) * pot), read_order) 
                       for i in range(len(kvec))], axis=-1)
 
 
-def pm_forces2(pos, mesh:jnp.ndarray, read_order:int=2, grad_fd=np.inf, lap_fd=np.inf):
+def pm_forces2(pos, mesh:jnp.ndarray, read_order:int=2, grad_fd=np.inf, lap_fd=np.inf,
+               on_grid:bool=False):
     """
     Return 2LPT source term.
     """
@@ -627,7 +675,7 @@ def pm_forces2(pos, mesh:jnp.ndarray, read_order:int=2, grad_fd=np.inf, lap_fd=n
             delta2 -= jnp.fft.irfftn(hess_ij * pot)**2
 
     # Employ 1 + 3 FFTs
-    force2 = pm_forces(pos, jnp.fft.rfftn(delta2), read_order, grad_fd=grad_fd, lap_fd=lap_fd)
+    force2 = pm_forces(pos, jnp.fft.rfftn(delta2), read_order, grad_fd=grad_fd, lap_fd=lap_fd, on_grid=on_grid)
     return force2
 
 
@@ -640,6 +688,8 @@ def lpt(
     read_order: int = 2,
     grad_fd: int = np.inf,
     lap_fd: int = np.inf,
+    on_grid: bool = False,
+    delta2_mesh: jnp.ndarray = None,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """
     Compute first or second order LPT displacement, at given scale factor(s).
@@ -647,20 +697,25 @@ def lpt(
     or Eq. 2 and 3 [Jenkins2010](https://arxiv.org/pdf/0910.0258)
 
     If `init_mesh` is provided in real space, perform an additional rfftn.
+    If `delta2_mesh` is provided (exact real-space 2LPT source sum_{i<j}(h_ii h_jj - h_ij^2)),
+    skip the 6 Hessian FFTs in pm_forces2.
     """
     if jnp.isrealobj(init_mesh):
         init_mesh = jnp.fft.rfftn(init_mesh)
 
     # Employ 3 FFTs
-    force1 = pm_forces(pos, init_mesh, read_order, grad_fd=grad_fd, lap_fd=lap_fd)
+    force1 = pm_forces(pos, init_mesh, read_order, grad_fd=grad_fd, lap_fd=lap_fd, on_grid=on_grid)
     dpos = a2g(cosmo, a) * force1
     vel = force1
 
-    # Employ 10 FFTs
+    # Employ 10 FFTs (or 4 FFTs when delta2_mesh is reused)
     if lpt_order == 2:
         # NOTE: For 3LPT and more, it can be more efficient to compute force only twice, 
         # for dpos and vel, than to compute it for every term.
-        force2 = pm_forces2(pos, init_mesh, read_order, grad_fd=grad_fd, lap_fd=lap_fd)
+        if delta2_mesh is not None and grad_fd == np.inf and lap_fd == np.inf:
+            force2 = pm_forces(pos, jnp.fft.rfftn(delta2_mesh), read_order, grad_fd=grad_fd, lap_fd=lap_fd, on_grid=on_grid)
+        else:
+            force2 = pm_forces2(pos, init_mesh, read_order, grad_fd=grad_fd, lap_fd=lap_fd, on_grid=on_grid)
         dpos -= a2g2(cosmo, a) * force2
         vel  -= a2dg2dg(cosmo, a) * force2
 

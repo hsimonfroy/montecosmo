@@ -748,6 +748,66 @@ class SkewNormal(Distribution):
             self.batch_shape)
 
 
+class WhiteFourierGaussian(Distribution):
+    """
+    Cut-sky whitened field likelihood (lik_type='white_gauss'): a real mesh `value` = loc + noise, the noise with covariance
+    cell_vol D^1/2 C D^1/2, where C is stationary with variance `var_k` per real Fourier degree of freedom (on the rfftn grid
+    of the mesh, e.g. s_e + s_k2e k^2), D = `mod` is diagonal in real space (e.g. 1 + s_ed delta), and only the cells where
+    `mask` are observed. With P_K the projection on the kept modes `kmask` (bool on the rfftn grid, e.g. k_min < |k| < k_Nyq,
+    dropping the corners of the cubic band) and z = `pad_noise` a fixed draw of the stationary noise C^1/2 (unit modulation),
+        r = mask P_K(value - loc) / sqrt(mod) + (1 - mask) z,
+        -2 ln L = sum_{k in K} w_k |r_k|^2 / (n cell_vol var_k) + f sum_{k in K} w_k ln(cell_vol var_k)
+                  + s sum_mask ln mod + s n_mask ln 2 pi,
+    n = mesh size, w_k = 1 or 2 rfft weights, f = n_mask / n the observed fraction, s the share of kept modes.
+    The Fourier-diagonal form is exact for the unmasked stationary field. Filling the unobserved cells with z keeps the
+    residual stationary, so that the band cut K does not mix the observed residual with the empty cells (without it, the
+    residual is zero outside the mask, its band-limited spectrum is no longer var_k, and the fit is biased). The
+    log-determinant is weighted by f (Szego).
+    `sample` draws loc + mask sqrt(mod) F eta (eta white), F the filter of var_k.
+    """
+    arg_constraints = {"loc": constraints.real}
+    support = constraints.real_vector
+
+    def __init__(self, loc, var_k, mask, cell_vol, mod=1., kmask=None, pad_noise=None, *, validate_args=None):
+        self.loc, self.var_k, self.mask, self.cell_vol, self.mod = loc, var_k, mask, cell_vol, mod
+        self.kmask, self.pad_noise = kmask, pad_noise
+        super().__init__(batch_shape=(), event_shape=jnp.shape(loc), validate_args=validate_args)
+
+    def _weights(self):
+        shape = self.event_shape
+        w = jnp.full(shape[:-1] + (shape[-1] // 2 + 1,), 2.)
+        w = w.at[..., 0].set(1.)
+        if shape[-1] % 2 == 0:
+            w = w.at[..., -1].set(1.)
+        return w
+
+    def sample(self, key, sample_shape=()):
+        shape = self.event_shape
+        eps = jr.normal(key, sample_shape + shape) * jnp.sqrt(self.cell_vol)
+        noise = jnp.fft.irfftn(jnp.fft.rfftn(eps, axes=(-3, -2, -1)) * jnp.sqrt(self.var_k), s=shape, axes=(-3, -2, -1))
+        return self.loc + self.mask * jnp.sqrt(self.mod) * noise
+
+    def log_prob(self, value):
+        n = np.prod(self.event_shape)
+        mask = jnp.asarray(self.mask, dtype=float)
+        n_mask = mask.sum()
+        w = self._weights()
+        diff = value - self.loc
+        share, vk_safe = 1., self.var_k
+        if self.kmask is not None:
+            diff = jnp.fft.irfftn(jnp.fft.rfftn(diff, axes=(-3, -2, -1)) * self.kmask, s=self.event_shape, axes=(-3, -2, -1))
+            share = jnp.sum(w * self.kmask) / jnp.sum(w)
+            w = w * self.kmask
+            vk_safe = jnp.where(self.kmask, jnp.maximum(self.var_k, 1e-30), 1.0)
+        r = mask * diff / jnp.sqrt(self.mod)
+        if self.pad_noise is not None:
+            r = r + (1.0 - mask) * self.pad_noise
+        rk = jnp.fft.rfftn(r, axes=(-3, -2, -1))
+        chi2 = jnp.sum(w * jnp.abs(rk)**2 / (n * self.cell_vol * vk_safe), axis=(-3, -2, -1))
+        logdet = n_mask / n * jnp.sum(w * jnp.log(self.cell_vol * vk_safe)) + share * jnp.sum(mask * jnp.log(self.mod))
+        return -0.5 * (chi2 + logdet + share * n_mask * jnp.log(2 * jnp.pi))
+
+
 class MarginalGaussianScale(Distribution):
     """Gaussian likelihood with a single shared noise scale analytically marginalized out.
 

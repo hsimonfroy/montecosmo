@@ -10,6 +10,7 @@ import os
 
 from montecosmo.model import FieldLevelModel
 from montecosmo.utils import h5save, h5load, h5save_tree, h5load_tree
+from montecosmo.gpu import free_gpu
 
 
 def map_chains(fn, n_chains):
@@ -50,9 +51,10 @@ def field_warmup(model, chains_dir, n_steps, desired_energy_var, n_chains,
     model.substitute(model.fiduc | {'count_mesh': model.count_mesh}, from_base=True)
     model.block()
 
-    params_start = jit(vmap(partial(model.kaiser_post, 
+    # one chain per GPU (not all chains on GPU 0, which the warmup then needs whole)
+    params_start = map_chains(partial(model.kaiser_post,
                                     # delta_obs=model.count2delta(model.count_mesh),
-                                    scale_field=scale_field)))(jr.split(jr.key(45), n_chains))
+                                    scale_field=scale_field), n_chains)(jr.split(jr.key(45), n_chains))
     print('\nField warmup params:', list(params_start))
 
     if not state_path.exists() or overwrite:
@@ -61,12 +63,14 @@ def field_warmup(model, chains_dir, n_steps, desired_energy_var, n_chains,
                                                 desired_energy_var=desired_energy_var,
                                                 diagonal_preconditioning=False), n_chains)
         state, config = warmup_fn(jr.split(jr.key(seed), n_chains), params_start)
+        del warmup_fn
         h5save_tree(state_path, state)
         h5save_tree(conf_path, config)
     else:
         print("Loading field warmup...")
         state = h5load_tree(state_path, IntegratorState)
         config = h5load_tree(conf_path, MCLMCAdaptationState)
+    free_gpu()   # unload the warmup programs before the next phase
     return state, config, params_start
 
 
@@ -82,8 +86,12 @@ def plot_field_warmup(model, params_start, state, save_dir, prob=(0.68, 0.95)):
 
     white_mesh = model.white_mesh
     kpow_true = model.spectrum(white_mesh)
-    kptcs_start = vmap(lambda x: model.powtranscoh(white_mesh, model.reparam(x)['white_mesh']))(params_start)
-    kptcs_warm = vmap(lambda x: model.powtranscoh(white_mesh, model.reparam(x)['white_mesh']))(state.position)
+    n_chains = len(tree.leaves(state.position)[0])
+    kptc_fn = map_chains(lambda x: model.powtranscoh(white_mesh, model.reparam(x)['white_mesh']), n_chains)
+    kptcs_start = tree.map(np.asarray, kptc_fn(params_start))   # one chain per GPU, results on the host
+    kptcs_warm = tree.map(np.asarray, kptc_fn(state.position))
+    del kptc_fn
+    free_gpu()
     # ICs are whitened -> theoretical reference is white noise: flat power = cell volume
     kpow_fid = kptcs_warm[0][0], jnp.ones_like(kptcs_warm[0][0])
     # kpow_fid = kptcs_warm[0][0], lin_power_interp(model.cosmo_fid, kpow=model.lin_kpow)(kptcs_warm[0][0])
@@ -109,12 +117,15 @@ def plot_field_warmup(model, params_start, state, save_dir, prob=(0.68, 0.95)):
 
 
 def full_warmup(model, obs, state_field, chains_dir, n_steps, desired_energy_var,
-                n_chains, tune_mass, eval_per_ess=1e3, seed=43, overwrite=False):
+                n_chains, tune_mass, eval_per_ess=1e3, seed=43, overwrite=False, overdisp_scalars=0.):
     """
     Full warmup: fix the `obs` params (dict of base values, incl. the observed 'count_mesh' field)
     and sample every other latent, seeding the field from the field-warmup `state_field`. The tuned
     config is collapsed to a single (median) config shared across chains, with trajectory length
     L set from the step size and the target `eval_per_ess`. Leaves the model conditioned on `obs`.
+    `overdisp_scalars` > 0 offsets every sampled scalar of the chain starts by a stratified, permuted value in
+    [-overdisp_scalars, overdisp_scalars] (in units of scale_fid), so that chains start overdispersed and a stalled
+    chain cannot fake R-hat ~ 1.
     """
     from montecosmo.samplers import get_mclmc_warmup
     from blackjax.mcmc.integrators import IntegratorState
@@ -128,16 +139,25 @@ def full_warmup(model, obs, state_field, chains_dir, n_steps, desired_energy_var
 
     if not state_path.exists() or overwrite:
         print("\nFull warmup...")
-        params_warm = jit(vmap(partial(model.kaiser_post,
+        params_warm = map_chains(partial(model.kaiser_post,
                             # delta_obs=model.count2delta(model.count_mesh)
-                            )))(jr.split(jr.key(45), n_chains))
+                            ), n_chains)(jr.split(jr.key(45), n_chains))   # one chain per GPU
         params_warm |= state_field.position if 'white_mesh' not in model.data else {}
+        if overdisp_scalars > 0:
+            rng = np.random.default_rng(seed + 1001)
+            offsets = np.linspace(-overdisp_scalars, overdisp_scalars, n_chains)
+            for k in sorted(params_warm):
+                if k != 'white_mesh_':
+                    off = rng.permutation(offsets).reshape((n_chains,) + (1,) * (params_warm[k].ndim - 1))
+                    params_warm[k] = params_warm[k] + jnp.asarray(off, dtype=params_warm[k].dtype)
+            print(f'Overdispersed scalar starts by +-{overdisp_scalars} scale_fid across {n_chains} chains')
         print('Full warmup params:', list(params_warm))
 
         warmup_fn = map_chains(get_mclmc_warmup(model.logpdf, n_steps=n_steps, config=None,
                                                 desired_energy_var=desired_energy_var,
                                                 diagonal_preconditioning=tune_mass), n_chains)
         state, config = warmup_fn(jr.split(jr.key(seed), n_chains), params_warm)
+        del warmup_fn
         print_mclmc_config(config, state)
 
         ss = jnp.median(config.step_size)
@@ -152,6 +172,7 @@ def full_warmup(model, obs, state_field, chains_dir, n_steps, desired_energy_var
         print("\nLoading full warmup...")
         state = h5load_tree(state_path, IntegratorState)
         config = h5load_tree(conf_path, MCLMCAdaptationState)
+    free_gpu()   # unload the warmup programs before sampling
     return state, config
 
 
@@ -190,6 +211,8 @@ def full_run(model, state, config, chains_dir, n_samples, n_runs, n_chains,
         print("MSE per dim:", jnp.mean(samples['mse_per_dim'], 1), '\n')
         h5save(chains_dir / f"run_{i_run}.h5", {k: np.asarray(v) for k, v in samples.items()})
         h5save_tree(last_path, state)
+    del run_fn
+    free_gpu()   # unload the sampling program before postprocessing
     return state
 
 
